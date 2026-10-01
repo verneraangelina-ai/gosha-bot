@@ -4,3 +4,5 @@ bot.log
 last_model.txt
 __pycache__/
 *.pyc
+state.json
+state.json.tmp

@@ -15,6 +15,7 @@ import json
 import os
 import random
 import re
+import signal
 import ssl
 import sys
 import threading
@@ -23,6 +24,8 @@ import urllib.error
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+
+import games as games_mod
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.txt")
@@ -40,6 +43,8 @@ DEFAULT_CONFIG = {
     "REPLY_EVERY": "0",
     "HISTORY_SIZE": "20",
     "REPLY_PREFIX": "",
+    "STATE_CHAT_ID": "",
+    "TZ_OFFSET": "5",
 }
 
 CONFIG_COMMENTS = """\
@@ -58,6 +63,8 @@ CONFIG_COMMENTS = """\
 # REPLY_EVERY         - бот сам влезает после каждых N сообщений без него (0 = выключено)
 # HISTORY_SIZE        - сколько последних сообщений беседы бот помнит
 # REPLY_PREFIX        - фраза, с которой бот начинает каждое своё сообщение (пусто = без неё)
+# STATE_CHAT_ID       - id личного чата с ботом (команда /myid), куда бот сохраняет очки игр
+# TZ_OFFSET           - часовой пояс для «лоха дня» (сдвиг от UTC в часах)
 """
 
 PROVIDERS = {
@@ -758,7 +765,7 @@ def user_name(user):
 
 
 HELP_TEXT = (
-    "Привет! Я бот с нейросетью Mistral 🤖\n\n"
+    "Привет! Я {name} 🤖\n\n"
     "<b>В личке</b> просто пиши мне что угодно.\n\n"
     "<b>В беседе</b> я отвечаю, когда:\n"
     "• меня упоминают: {mention} как дела?\n"
@@ -766,6 +773,7 @@ HELP_TEXT = (
     "• сообщение начинается с «{trigger}»: {trigger}, расскажи анекдот\n"
     "• пишут команду /ask вопрос\n\n"
     "Ответь реплаем на чужое сообщение и упомяни меня - я его прокомментирую 😏\n\n"
+    "🎮 /games - игры: лох дня, пара дня, викторина, крокодил, казино\n"
     "/reset - забыть, о чём говорили"
 )
 
@@ -806,6 +814,8 @@ class Bot:
         trig = "|".join(re.escape(t) for t in sorted(self.triggers, key=len, reverse=True))
         self.trigger_re = re.compile(r"^\s*(?:{})(?:[\s,.:!?;-]+|$)".format(trig), re.I) if trig else None
         self.mention_re = re.compile(r"@" + re.escape(self.username) + r"\b", re.I) if self.username else None
+        self.games = games_mod.Games(self, cfg, log=log, ssl_ctx=SSL_CTX, user_agent=USER_AGENT,
+                                     base_dir=BASE_DIR)
 
     # --- память
 
@@ -860,6 +870,12 @@ class Bot:
     # --- обработка сообщений
 
     def handle_update(self, update):
+        if update.get("callback_query"):
+            try:
+                self.games.on_callback(update["callback_query"])
+            except Exception as e:
+                log("Ошибка при нажатии кнопки: {!r}".format(e))
+            return
         msg = update.get("message")
         if not msg:
             return
@@ -879,6 +895,7 @@ class Bot:
 
     def help_text(self):
         return HELP_TEXT.format(
+            name=html.escape(self.first_name),
             mention=html.escape("@" + (self.me.get("username") or "")),
             trigger=html.escape(self.triggers[0] if self.triggers else "бот"),
         )
@@ -895,6 +912,7 @@ class Bot:
             return
         if sender.get("is_bot"):
             return
+        self.games.track(msg)
         text = msg.get("text") or msg.get("caption") or ""
         if not text.strip():
             return
@@ -916,6 +934,14 @@ class Bot:
                 self.forget(chat_id)
                 self.send_plain(msg, "Всё, я ничего не помню 🫥")
                 return
+            elif cmd == "myid":
+                log("/myid: {} - id пользователя {}, id чата {}".format(name, sender.get("id"), chat_id))
+                self.send_html(msg, html.escape(self.with_prefix("")) +
+                               "Твой Telegram id: <code>{}</code>\nid этого чата: <code>{}</code>".format(
+                                   sender.get("id"), chat_id))
+                return
+            elif self.games.handle_command(cmd, rest, msg):
+                return
             elif cmd == "ask":
                 if not rest:
                     self.send_plain(msg, "Напиши вопрос после команды: /ask как дела?")
@@ -924,9 +950,11 @@ class Bot:
                 return self.reply(msg, name, text, forced=True)
             else:
                 if is_private:
-                    self.send_plain(msg, "Не знаю такой команды. Есть /help, /ask и /reset.")
+                    self.send_plain(msg, "Не знаю такой команды. Есть /help, /games, /ask и /reset.")
                 return
 
+        if self.games.handle_text(msg, text):
+            return
         return self.reply(msg, name, text, forced=is_private)
 
     def reply(self, msg, name, text, forced):
@@ -1089,6 +1117,7 @@ class Bot:
         try:
             self.tg.call("setMyCommands", commands=[
                 {"command": "ask", "description": "Спросить нейросеть"},
+            ] + [{"command": c, "description": d} for c, d in games_mod.GAME_COMMANDS] + [
                 {"command": "reset", "description": "Забыть разговор"},
                 {"command": "help", "description": "Как со мной общаться"},
             ])
@@ -1096,6 +1125,7 @@ class Bot:
             log("setMyCommands: {}".format(e))
 
     def run(self):
+        self.games.start()
         self.setup()
         pool = ThreadPoolExecutor(max_workers=8)
         offset = None
@@ -1104,7 +1134,7 @@ class Bot:
             try:
                 updates = self.tg.call(
                     "getUpdates", _timeout=70, offset=offset, timeout=50,
-                    allowed_updates=["message"], limit=100,
+                    allowed_updates=["message", "callback_query"], limit=100,
                 )
                 backoff = 1
             except TelegramError as e:
@@ -1396,6 +1426,19 @@ def main():
         print("  потом удали бота из беседы и добавь заново. (Или просто сделай бота админом беседы.)")
 
     bot = Bot(tg, ai, cfg, me)
+    RUNNING["bot"] = bot
+
+    def on_stop(signum, frame):
+        log("Получил сигнал остановки - сохраняю игры и выключаюсь")
+        try:
+            bot.games.store.flush(force=True)
+        finally:
+            os._exit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, on_stop)
+    except (ValueError, OSError, AttributeError):
+        pass
     print()
     print("🚀 Бот @{} работает! Нейросети: {} (первая модель: {})".format(
         me.get("username"), ai.name, ai.model))
@@ -1406,8 +1449,13 @@ def main():
     bot.run()
 
 
+RUNNING = {}
+
+
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
+        if RUNNING.get("bot"):
+            RUNNING["bot"].games.store.flush(force=True)
         print("\nБот выключен.")
