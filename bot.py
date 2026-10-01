@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
     "RANDOM_REPLY_MIN_GAP": "10",
     "REPLY_EVERY": "0",
     "HISTORY_SIZE": "20",
+    "REPLY_PREFIX": "",
 }
 
 CONFIG_COMMENTS = """\
@@ -56,6 +57,7 @@ CONFIG_COMMENTS = """\
 # RANDOM_REPLY_MIN_GAP - не чаще, чем раз во столько минут бот влезает сам
 # REPLY_EVERY         - бот сам влезает после каждых N сообщений без него (0 = выключено)
 # HISTORY_SIZE        - сколько последних сообщений беседы бот помнит
+# REPLY_PREFIX        - фраза, с которой бот начинает каждое своё сообщение (пусто = без неё)
 """
 
 PROVIDERS = {
@@ -794,6 +796,7 @@ class Bot:
         except ValueError:
             self.reply_every = 0
         self.since_reply = {}  # сколько сообщений в беседе прошло с последней реплики бота
+        self.prefix = (cfg.get("REPLY_PREFIX") or "").strip()
         try:
             self.history_size = max(2, int(cfg.get("HISTORY_SIZE") or 20))
         except ValueError:
@@ -887,7 +890,8 @@ class Bot:
         # бота добавили в беседу - поздороваемся
         if any(m.get("id") == self.bot_id for m in msg.get("new_chat_members") or []):
             log("Меня добавили в беседу «{}»".format(chat.get("title") or ""))
-            self.send_html(msg, self.help_text())
+            self.send_html(msg, html.escape(self.with_prefix("")).strip() + "\n\n" + self.help_text()
+                               if self.prefix else self.help_text())
             return
         if sender.get("is_bot"):
             return
@@ -905,7 +909,8 @@ class Bot:
             elif not for_me:
                 return
             elif cmd in ("start", "help"):
-                self.send_html(msg, self.help_text())
+                self.send_html(msg, html.escape(self.with_prefix("")).strip() + "\n\n" + self.help_text()
+                               if self.prefix else self.help_text())
                 return
             elif cmd == "reset":
                 self.forget(chat_id)
@@ -982,11 +987,28 @@ class Bot:
             stop_typing.set()
 
         answer = re.sub(r"^\s*" + re.escape(self.first_name) + r"\s*:\s*", "", answer).strip()
+        answer = self.strip_prefix(answer)
         if not answer:
             answer = "🤐"
         self.remember(chat_id, "assistant", answer)
-        for chunk in split_text(answer):
+        for chunk in split_text(self.with_prefix(answer)):
             self.send_html(msg, md_to_html(chunk), fallback=chunk)
+
+    def with_prefix(self, text):
+        """Добавляет фразу из REPLY_PREFIX в начало сообщения."""
+        if not self.prefix:
+            return text
+        sep = " " if self.prefix[-1] in ".!?…:)" else ". "
+        return self.prefix + sep + text
+
+    def strip_prefix(self, text):
+        """Если модель повторила фразу сама - убираем, чтобы не было дважды."""
+        if not self.prefix:
+            return text
+        core = self.prefix.rstrip(".!?… ").lower()
+        if text.lower().startswith(core):
+            text = text[len(core):].lstrip(" .,!?…:-—\n")
+        return text
 
     def wants_to_interject(self, chat_id, text):
         """Решает, влезть ли в разговор самому: каждые REPLY_EVERY сообщений или по шансу,
@@ -1051,6 +1073,7 @@ class Bot:
             log("Не смог отправить сообщение: {}".format(e))
 
     def send_plain(self, msg, text):
+        text = self.with_prefix(text)
         try:
             self._send(msg, text)
         except Exception as e:
