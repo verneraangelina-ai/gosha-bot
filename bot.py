@@ -163,8 +163,13 @@ def make_ssl_context():
 SSL_CTX = make_ssl_context()
 
 
+# Некоторые сервисы (Groq) стоят за Cloudflare, который не пускает стандартную
+# «подпись» Python-urllib (ошибка 1010) - представляемся нормальным клиентом.
+USER_AGENT = "Mozilla/5.0 (compatible; GoshaBot/1.0; +https://t.me)"
+
+
 def http_get_json(url, timeout=30, headers=None):
-    all_headers = {"Accept": "application/json"}
+    all_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if headers:
         all_headers.update(headers)
     req = urllib.request.Request(url, headers=all_headers)
@@ -181,7 +186,8 @@ class HttpError(Exception):
 
 def http_post_json(url, payload, headers=None, timeout=60):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    all_headers = {"Content-Type": "application/json; charset=utf-8"}
+    all_headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": USER_AGENT,
+                   "Accept": "application/json"}
     if headers:
         all_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=all_headers, method="POST")
