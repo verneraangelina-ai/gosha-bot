@@ -867,7 +867,7 @@ class Games:
                     explanation = text
                     break
             if not explanation:
-                explanation = "Нейросеть приуныла, так что без описания. Начинается на «{}». Гадайте, умники.".format(
+                explanation = "мне лень объяснять. начинается на «{}», гадайте, умники".format(
                     word[0].upper())
             letters = len(word.replace(" ", ""))
             words_info = " ({} слова)".format(len(word.split())) if " " in word else ""
