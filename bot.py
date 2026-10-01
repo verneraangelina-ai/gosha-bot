@@ -377,12 +377,12 @@ def short_error(body):
 def extract_text(res):
     if isinstance(res, dict) and res.get("error"):
         raise AIError(
-            "Нейросеть вернула ошибку, попробуй ещё раз.",
+            "чё? не расслышал, повтори",
             "Ответ с ошибкой: {}".format(json.dumps(res["error"], ensure_ascii=False)[:300]),
         )
     choices = (res or {}).get("choices") or []
     if not choices:
-        raise AIError("Нейросеть промолчала, попробуй ещё раз.", "Пустой ответ: {}".format(str(res)[:300]))
+        raise AIError("мысль потерял. повтори, а?", "Пустой ответ: {}".format(str(res)[:300]))
     content = (choices[0].get("message") or {}).get("content")
     if isinstance(content, list):  # модели с «размышлениями» отдают куски
         parts = []
@@ -560,7 +560,7 @@ class AI:
         # если хоть одну модель не пустили настройки приватности - подскажем, где их включить
         if policy_error or last_error:
             raise self._explain(policy_error or last_error)
-        raise AIError("Все нейросети заняты, попробуй через минутку 🥵", "Нет доступных моделей")
+        raise AIError("погоди, я занят. через минуту напиши", "Нет доступных моделей")
 
     def _chat_once(self, model, messages, max_tokens):
         payload = {
@@ -593,7 +593,7 @@ class AI:
             raise
         except (urllib.error.URLError, OSError) as e:
             raise AIError(
-                "Не достучался до нейросети, попробуй ещё раз.",
+                "у меня инет лагает, повтори",
                 "Нет связи с {}: {}".format(self.name, e),
             )
         if isinstance(res, dict) and isinstance(res.get("error"), dict):
@@ -636,31 +636,31 @@ class AI:
         body = e.body.lower()
         if e.status == 401:
             return AIError(
-                "Ключ нейросети не работает 🙈 Хозяйка, проверь ключ.",
+                "чёт мне хреново. Shiza, глянь, а? 🙈",
                 "Ключ {} не подходит (401). Проверь его в настройках (config.txt или "
                 "Environment на Render).".format(self.name),
                 kind="auth",
             )
         if e.status == 402:
             return AIError(
-                "Нейросеть просит денег, а мы бесплатные 💸",
+                "я на мели, отстаньте 💸",
                 "{}: недостаточно кредитов (402). Для OpenRouter оставь бесплатную модель "
                 "(с :free в названии).".format(self.name),
             )
         if e.status == 429:
             if "per-day" in body or "per day" in body or "daily" in body:
                 return AIError(
-                    "На сегодня бесплатные сообщения закончились 😴 Возвращайтесь завтра!",
+                    "всё, я на сегодня выдохся. завтра поговорим 😴",
                     "Дневной лимит бесплатных сообщений исчерпан ({}).".format(self.name),
                     kind="daily",
                 )
             return AIError(
-                "Слишком много вопросов сразу, дай мне секунду и спроси ещё раз 🥵",
+                "вы чё все разом пишете, дайте секунду 🥵",
                 "Лимит запросов ({}): {}".format(self.name, e.body[:200]),
             )
         if e.status == 404 and ("data policy" in body or "privacy" in body or "free model" in body):
             return AIError(
-                "Нейросеть пока выключена в настройках, хозяйка уже чинит 🔧",
+                "не могу щас говорить, Shiza в курсе",
                 "OpenRouter не пускает к бесплатным моделям. Зайди на openrouter.ai -> Settings -> "
                 "Privacy и включи переключатели для бесплатных моделей (free endpoints / "
                 "free model publication).",
@@ -668,17 +668,17 @@ class AI:
             )
         if e.status in (400, 404) and "model" in body:
             return AIError(
-                "Что-то с моделью нейросети, хозяйка разберётся 🔧",
+                "туплю сегодня жёстко, Shiza разберётся",
                 "Модель «{}» недоступна: {}. Поправь MODEL в config.txt "
                 "(или оставь пустым).".format(self.model, e.body[:200]),
             )
         if e.status == 403 or (e.status == 400 and ("plan" in body or "subscription" in body)):
             return AIError(
-                "Нейросеть не пускает этот ключ 🙈",
+                "не могу щас, потом 🙈",
                 "{} отказал ({}): {}".format(self.name, e.status, e.body[:300]),
             )
         return AIError(
-            "Нейросеть приуныла и не ответила, попробуй ещё раз 🤷",
+            "задумался и забыл, что хотел сказать. ещё раз 🤷",
             "Ошибка {} ({}): {}".format(self.name, e.status, e.body[:300]),
         )
 
@@ -767,7 +767,7 @@ def user_name(user):
 
 
 HELP_TEXT = (
-    "Привет! Я {name} 🤖\n\n"
+    "Привет! Я {name} 😏\n\n"
     "<b>В личке</b> просто пиши мне что угодно.\n\n"
     "<b>В беседе</b> я отвечаю, когда:\n"
     "• меня упоминают: {mention} как дела?\n"
@@ -850,7 +850,8 @@ class Bot:
             + "Сообщения людей приходят в формате «Имя: текст». "
             "Пиши только саму реплику - без своего имени и без двоеточия в начале. "
             "Никогда не показывай свои рассуждения, анализ и черновики - сразу готовый ответ. "
-            "Пиши грамотно, на чистом языке собеседника: если пишут по-русски - без английских слов и вставок."
+            "Пиши без ошибок в словах (регистр и пунктуация - как в живом чате), на языке собеседника: "
+            "если пишут по-русски - без английских слов и вставок."
         )
         if self.owner_ids:
             system += (
@@ -1126,7 +1127,7 @@ class Bot:
             log("deleteWebhook: {}".format(e))
         try:
             self.tg.call("setMyCommands", commands=[
-                {"command": "ask", "description": "Спросить нейросеть"},
+                {"command": "ask", "description": "Спросить Гошу"},
             ] + [{"command": c, "description": d} for c, d in games_mod.GAME_COMMANDS] + [
                 {"command": "reset", "description": "Забыть разговор"},
                 {"command": "help", "description": "Как со мной общаться"},
