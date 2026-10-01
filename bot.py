@@ -31,6 +31,8 @@ CHARACTER_PATH = os.path.join(BASE_DIR, "character.txt")
 DEFAULT_CONFIG = {
     "TELEGRAM_TOKEN": "",
     "AI_KEY": "",
+    "AI_KEY_2": "",
+    "AI_KEY_3": "",
     "MODEL": "",
     "TRIGGER_WORDS": "бот",
     "RANDOM_REPLY_CHANCE": "0",
@@ -43,7 +45,9 @@ CONFIG_COMMENTS = """\
 # Настройки бота. Меняй значения после знака =, сохрани файл и перезапусти бота.
 #
 # TELEGRAM_TOKEN      - токен бота от @BotFather
-# AI_KEY              - ключ OpenRouter (sk-or-...) или ключ Mistral
+# AI_KEY              - ключ OpenRouter (sk-or-...), Groq (gsk_...) или Mistral
+# AI_KEY_2, AI_KEY_3  - запасные ключи других сервисов: бот сам переключится,
+#                       если у первого кончится лимит. Первым всегда идёт Groq.
 # MODEL               - модель; пусто = выбрать автоматически
 # TRIGGER_WORDS       - слова через запятую: если сообщение в беседе начинается
 #                       с такого слова ("бот, как дела?"), бот ответит
@@ -55,12 +59,21 @@ CONFIG_COMMENTS = """\
 """
 
 PROVIDERS = {
+    "groq": {
+        "id": "groq",
+        "name": "Groq",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "models_url": "https://api.groq.com/openai/v1/models",
+        "model": "llama-3.3-70b-versatile",
+    },
     "openrouter": {
+        "id": "openrouter",
         "name": "OpenRouter",
         "url": "https://openrouter.ai/api/v1/chat/completions",
         "model": "mistralai/mistral-small-3.1-24b-instruct:free",
     },
     "mistral": {
+        "id": "mistral",
         "name": "Mistral",
         "url": "https://api.mistral.ai/v1/chat/completions",
         "model": "mistral-small-latest",
@@ -150,8 +163,11 @@ def make_ssl_context():
 SSL_CTX = make_ssl_context()
 
 
-def http_get_json(url, timeout=30):
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+def http_get_json(url, timeout=30, headers=None):
+    all_headers = {"Accept": "application/json"}
+    if headers:
+        all_headers.update(headers)
+    req = urllib.request.Request(url, headers=all_headers)
     with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -217,14 +233,19 @@ class Telegram:
 class AIError(Exception):
     """Ошибка нейросети. user_text - что сказать в чате, hint - что написать в окне."""
 
-    def __init__(self, user_text, hint=""):
+    def __init__(self, user_text, hint="", kind="other"):
         super().__init__(hint or user_text)
         self.user_text = user_text
         self.hint = hint
+        self.kind = kind  # auth / daily / policy / other
 
 
 def detect_provider(key):
-    return PROVIDERS["openrouter"] if key.startswith("sk-or-") else PROVIDERS["mistral"]
+    if key.startswith("sk-or-"):
+        return PROVIDERS["openrouter"]
+    if key.startswith("gsk_"):
+        return PROVIDERS["groq"]
+    return PROVIDERS["mistral"]
 
 
 OPENROUTER_PREFERRED = [
@@ -239,6 +260,7 @@ FAMILY_ORDER = ["mistral", "qwen", "deepseek", "gemma", "kimi", "glm", "gpt-oss"
                 "nemotron", "hermes"]
 # модели, которые для болтовни не годятся вообще
 SKIP_WORDS = ["guard", "embed", "rerank", "tts", "whisper", "audio", "image", "moderation", "safety",
+              "lyria", "compound", "allam", "orpheus", "playai", "distil", "music", "speech",
               "inkling"]
 # слабые для русского и болтовни: маленькие, «думающие», для кода и т.п. - только в крайнем случае
 WEAK_WORDS = ["coder", "devstral", "codestral", "math", "-vl", "vision", "ocr", "prover",
@@ -293,6 +315,31 @@ def openrouter_free_models():
         found.append(m)
     found.sort(key=lambda m: model_rank(m["id"], m.get("context_length")))
     return [m["id"] for m in found]
+
+
+def groq_models(key):
+    """Модели Groq, доступные этому ключу (лучшие - первыми)."""
+    try:
+        data = http_get_json(PROVIDERS["groq"]["models_url"], timeout=20,
+                             headers={"Authorization": "Bearer " + key}).get("data") or []
+    except Exception:
+        return []
+    found = []
+    for m in data:
+        mid = str(m.get("id") or "")
+        if not mid or m.get("active") is False or any(w in mid.lower() for w in SKIP_WORDS):
+            continue
+        found.append(m)
+    found.sort(key=lambda m: model_rank(m["id"], m.get("context_window")))
+    return [m["id"] for m in found]
+
+
+def available_models(ai):
+    if ai.provider_id == "openrouter":
+        return openrouter_free_models()
+    if ai.provider_id == "groq":
+        return groq_models(ai.key)
+    return []
 
 
 def pick_openrouter_model(default):
@@ -401,15 +448,17 @@ class AI:
         self.url = provider["url"]
         self.model = model or provider["model"]
         self.is_mistral = provider is PROVIDERS["mistral"]
+        self.provider_id = provider["id"]
         # у mistral-small-latest можно выключить «размышления» - отвечает быстрее
         self.send_reasoning_off = self.is_mistral and self.model == "mistral-small-latest"
         # запасные модели: только для OpenRouter и только если модель не задана вручную
-        self.auto_model = not self.is_mistral and not model
+        self.auto_model = self.provider_id in ("openrouter", "groq") and not model
         self.candidates = [self.model]
         self.lock = threading.Lock()
         # просим OpenRouter не присылать рассуждения «думающих» моделей
-        self.send_openrouter_reasoning = not self.is_mistral
+        self.send_openrouter_reasoning = self.provider_id == "openrouter"
         self.cooldown = {}     # модель -> время, до которого её не трогаем
+        self.no_reasoning_param = set()  # модели Groq, которые не понимают reasoning_effort
 
     def use_free_models(self, models):
         """Запоминает список бесплатных моделей (лучшие - первыми)."""
@@ -418,14 +467,20 @@ class AI:
                 self.candidates = list(models)
                 self.model = self.candidates[0]
 
-    @staticmethod
-    def _fatal(e):
-        """Ошибки, при которых другая модель не поможет."""
+    def _fatal(self, e):
+        """Ошибки, при которых другая модель этого же сервиса не поможет."""
         body = e.body.lower()
-        return e.status == 401 or (e.status == 429 and ("per-day" in body or "per day" in body))
+        if e.status == 401:
+            return True
+        # у OpenRouter дневной лимит общий на все бесплатные модели, у Groq - свой у каждой модели
+        return (self.provider_id != "groq" and e.status == 429
+                and ("per-day" in body or "per day" in body))
 
     def _mark_failed(self, model, e):
-        if e.status in (400, 403, 404, 422):
+        body = e.body.lower()
+        if e.status == 429 and ("per day" in body or "per-day" in body):
+            self.cooldown[model] = time.time() + 3600  # у этой модели кончился дневной лимит
+        elif e.status in (400, 403, 404, 413, 422):
             # недоступна этому аккаунту или прислала ерунду - 10 минут не трогаем
             # (за это время можно поменять настройки на сайте, и модель вернётся сама)
             self.cooldown[model] = time.time() + 600
@@ -501,8 +556,12 @@ class AI:
             payload["reasoning_effort"] = "none"
         if self.send_openrouter_reasoning:
             payload["reasoning"] = {"enabled": False, "exclude": True}
+        groq_think_off = (self.provider_id == "groq" and "qwen3" in model.lower()
+                          and model not in self.no_reasoning_param)
+        if groq_think_off:
+            payload["reasoning_effort"] = "none"  # Qwen3 на Groq: отвечать сразу, без размышлений
         headers = {"Authorization": "Bearer " + self.key}
-        if not self.is_mistral:
+        if self.provider_id == "openrouter":
             headers["HTTP-Referer"] = "https://t.me"
             headers["X-Title"] = "Telegram fun bot"
         try:
@@ -510,6 +569,9 @@ class AI:
         except HttpError as e:
             if e.status == 400 and self.send_reasoning_off and "reasoning" in e.body.lower():
                 self.send_reasoning_off = False
+                return self._chat_once(model, messages, max_tokens)
+            if e.status == 400 and groq_think_off and "reasoning" in e.body.lower():
+                self.no_reasoning_param.add(model)
                 return self._chat_once(model, messages, max_tokens)
             raise
         except (urllib.error.URLError, OSError) as e:
@@ -558,8 +620,9 @@ class AI:
         if e.status == 401:
             return AIError(
                 "Ключ нейросети не работает 🙈 Хозяйка, проверь ключ.",
-                "Ключ {} не подходит (401). Открой config.txt и вставь правильный AI_KEY, "
-                "или удали строку AI_KEY и запусти бота заново.".format(self.name),
+                "Ключ {} не подходит (401). Проверь его в настройках (config.txt или "
+                "Environment на Render).".format(self.name),
+                kind="auth",
             )
         if e.status == 402:
             return AIError(
@@ -572,6 +635,7 @@ class AI:
                 return AIError(
                     "На сегодня бесплатные сообщения закончились 😴 Возвращайтесь завтра!",
                     "Дневной лимит бесплатных сообщений исчерпан ({}).".format(self.name),
+                    kind="daily",
                 )
             return AIError(
                 "Слишком много вопросов сразу, дай мне секунду и спроси ещё раз 🥵",
@@ -583,6 +647,7 @@ class AI:
                 "OpenRouter не пускает к бесплатным моделям. Зайди на openrouter.ai -> Settings -> "
                 "Privacy и включи переключатели для бесплатных моделей (free endpoints / "
                 "free model publication).",
+                kind="policy",
             )
         if e.status in (400, 404) and "model" in body:
             return AIError(
@@ -599,6 +664,40 @@ class AI:
             "Нейросеть приуныла и не ответила, попробуй ещё раз 🤷",
             "Ошибка {} ({}): {}".format(self.name, e.status, e.body[:300]),
         )
+
+
+class MultiAI:
+    """Несколько нейросетевых сервисов: если у одного кончился лимит или он сломался - спрашиваем следующий."""
+
+    PRIORITY = {"groq": 0, "mistral": 1, "openrouter": 2}
+
+    def __init__(self, ais):
+        self.ais = sorted(ais, key=lambda a: self.PRIORITY.get(a.provider_id, 9))
+        self.pause = {}
+
+    @property
+    def name(self):
+        return " + ".join(a.name for a in self.ais)
+
+    @property
+    def model(self):
+        return self.ais[0].model
+
+    def chat(self, messages, max_tokens=1200):
+        now = time.time()
+        active = [a for a in self.ais if self.pause.get(id(a), 0) <= now] or list(self.ais)
+        errors = []
+        for i, ai in enumerate(active):
+            try:
+                return ai.chat(messages, max_tokens)
+            except AIError as e:
+                errors.append(e)
+                if e.kind in ("daily", "auth"):
+                    self.pause[id(ai)] = time.time() + 1800  # полчаса его не дёргаем
+                if i + 1 < len(active):
+                    log("{} не ответил ({}), спрашиваю {}".format(ai.name, e.kind, active[i + 1].name))
+        not_daily = [e for e in errors if e.kind != "daily"]
+        raise not_daily[0] if not_daily else errors[0]
 
 
 # ---------------------------------------------------------------- оформление
@@ -1143,17 +1242,7 @@ def setup_ai(cfg):
             key = ""
             continue
         ai = AI(key, cfg.get("MODEL", ""))
-        if ai.auto_model:
-            print("Ищу бесплатные модели на OpenRouter...")
-            free = openrouter_free_models()
-            if free:
-                ai.use_free_models(free)
-                if "mistral" not in ai.model.lower():
-                    print("ℹ Бесплатного Mistral на OpenRouter сейчас нет - беру другую бесплатную модель.")
-                print("✓ Модель: {} (запасных: {})".format(ai.model, len(free) - 1))
-                print("  Очередь моделей: " + ", ".join(m.split("/")[-1] for m in free[:8]))
-            else:
-                print("⚠ Не получилось загрузить список моделей OpenRouter, пробую {}".format(ai.model))
+        prepare_models(ai)
         if key == saved_key:
             return ai
         print("Проверяю ключ {} (модель {})...".format(ai.name, ai.model))
@@ -1173,6 +1262,32 @@ def setup_ai(cfg):
         cfg["AI_KEY"] = key
         save_config(cfg)
         return ai
+
+
+def prepare_models(ai):
+    if not ai.auto_model:
+        return
+    print("Ищу бесплатные модели на {}...".format(ai.name))
+    models = available_models(ai)
+    if models:
+        ai.use_free_models(models)
+        print("✓ {}: модель {} (запасных: {})".format(ai.name, ai.model, len(models) - 1))
+        print("  Очередь моделей: " + ", ".join(m.split("/")[-1] for m in models[:8]))
+    else:
+        print("⚠ Не получилось загрузить список моделей {}, пробую {}".format(ai.name, ai.model))
+
+
+def setup_extra_ais(cfg):
+    """Запасные ключи AI_KEY_2, AI_KEY_3 (без вопросов в консоли)."""
+    extras = []
+    for name in ("AI_KEY_2", "AI_KEY_3"):
+        key = (cfg.get(name) or "").strip()
+        if not key or key == cfg.get("AI_KEY"):
+            continue
+        ai = AI(key)
+        prepare_models(ai)
+        extras.append(ai)
+    return extras
 
 
 class Tee:
@@ -1229,7 +1344,7 @@ def main():
     if os.name == "nt":
         os.system("")  # включает цвета/юникод в старых консолях Windows
     print("=" * 60)
-    print("  Телеграм-бот с нейросетью Mistral")
+    print("  Телеграм-бот Гоша")
     print("=" * 60)
 
     cfg = load_config()
@@ -1237,7 +1352,7 @@ def main():
         save_config(cfg)
 
     tg, me = setup_telegram(cfg)
-    ai = setup_ai(cfg)
+    ai = MultiAI([setup_ai(cfg)] + setup_extra_ais(cfg))
 
     if not me.get("can_join_groups", True):
         print()
@@ -1253,9 +1368,11 @@ def main():
 
     bot = Bot(tg, ai, cfg, me)
     print()
-    print("🚀 Бот @{} работает! Нейросеть: {} ({})".format(me.get("username"), ai.name, ai.model))
-    print("   Пока это окно открыто - бот отвечает. Закрыть окно = выключить бота.")
-    print("   Характер бота - в файле character.txt (изменения подхватываются сразу).")
+    print("🚀 Бот @{} работает! Нейросети: {} (первая модель: {})".format(
+        me.get("username"), ai.name, ai.model))
+    if interactive():
+        print("   Пока это окно открыто - бот отвечает. Закрыть окно = выключить бота.")
+        print("   Характер бота - в файле character.txt (изменения подхватываются сразу).")
     print()
     bot.run()
 
