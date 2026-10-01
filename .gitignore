@@ -1,0 +1,6 @@
+config.txt
+config.env
+bot.log
+last_model.txt
+__pycache__/
+*.pyc
