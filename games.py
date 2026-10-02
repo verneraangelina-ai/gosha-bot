@@ -555,6 +555,11 @@ class Games:
             if changed or random.random() < 0.05:
                 self.store.touch()
 
+    def tagged(self, uid, name):
+        """Имя с пометкой хозяйки/уважаемого - чтобы нейросеть знала, с кем говорит."""
+        tag = getattr(self.bot, "tagged_name", None)
+        return tag(uid, name) if tag else name
+
     def name_of(self, c, uid):
         return ((c.get("members") or {}).get(str(uid)) or {}).get("name") or "Кто-то"
 
@@ -657,7 +662,8 @@ class Games:
         roast = self.ai_line(chat, (
             "Ты только что выбрал участника «{}» лохом дня в этой беседе. Напиши к этому один-два "
             "хлёстких подкола в своём стиле — можно припомнить, что он(а) писал(а) в беседе. "
-            "Не пиши само объявление «лох дня — имя», его уже написали. Только комментарий.").format(name))
+            "Не пиши само объявление «лох дня — имя», его уже написали. Только комментарий.").format(
+                self.tagged(uid, name)))
         text = "🤡 <b>Лох дня</b> — {}!\n\n{}\n\n<i>Это уже {}-й раз. Почёт и уважение.</i>".format(
             mention(uid, name), html.escape(roast or random.choice(LOH_CANNED)), times)
         self.reply(msg, text)
@@ -687,7 +693,7 @@ class Games:
         line = self.ai_line(chat, (
             "Ты только что объявил «{}» и «{}» парой дня в этой беседе. Напиши к этому одну-две "
             "смешные ехидные фразы про них как про пару, без пошлости. Не повторяй само объявление. "
-            "Только комментарий.").format(na, nb))
+            "Только комментарий.").format(self.tagged(a, na), self.tagged(b, nb)))
         self.reply(msg, "💘 <b>Пара дня</b>: {} + {}!\n\n{}".format(
             mention(a, na), mention(b, nb), html.escape(line or random.choice(PARA_CANNED))))
 
